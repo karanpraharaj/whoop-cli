@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+"""
+Whoop CLI - Access your Whoop data from the command line.
+Uses Whoop API v2 with OAuth 2.0 authentication.
+"""
+
+import argparse
+import json
+import os
+import sys
+import webbrowser
+from datetime import datetime, timedelta
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import urlencode, urlparse, parse_qs
+import requests
+
+# Paths
+CONFIG_DIR = Path(__file__).parent
+CONFIG_FILE = CONFIG_DIR / "config.json"
+TOKEN_FILE = CONFIG_DIR / "token.json"
+
+# Sport ID to name mapping
+SPORT_NAMES = {
+    0: "Running", 1: "Cycling", 2: "Swimming", 3: "Weightlifting", 4: "HIIT",
+    5: "Yoga", 6: "Pilates", 7: "CrossFit", 8: "Rowing", 9: "Walking",
+    10: "Tennis", 11: "Basketball", 12: "Soccer", 13: "Golf", 14: "Boxing",
+    15: "MMA", 16: "Climbing", 17: "Hiking", 18: "Spin", 19: "Dance",
+    20: "Surfing", 21: "Skiing", 22: "Snowboarding", 23: "Martial Arts",
+    24: "Elliptical", 25: "Stairmaster", 26: "Meditation", 27: "Other",
+    28: "Activity", 29: "Gymnastics", 30: "WHOOP Breathwork", 33: "Stretching",
+    44: "Functional Fitness", 48: "Duathlon", 52: "Triathlon", 63: "Pickleball",
+    71: "Assault Bike", -1: "Activity"
+}
+
+
+def load_config():
+    """Load OAuth config."""
+    if not CONFIG_FILE.exists():
+        print("Error: config.json not found", file=sys.stderr)
+        sys.exit(1)
+    with open(CONFIG_FILE) as f:
+        return json.load(f)
+
+
+def load_token():
+    """Load saved OAuth token."""
+    if TOKEN_FILE.exists():
+        with open(TOKEN_FILE) as f:
+            return json.load(f)
+    return None
+
+
+def save_token(token):
+    """Save OAuth token."""
+    with open(TOKEN_FILE, "w") as f:
+        json.dump(token, f, indent=2)
+
+
+class OAuthCallbackHandler(BaseHTTPRequestHandler):
+    """Handle OAuth callback."""
+
+    def log_message(self, format, *args):
+        pass  # Suppress HTTP logs
+
+    def do_GET(self):
+        query = parse_qs(urlparse(self.path).query)
+        if "code" in query:
+            self.server.auth_code = query["code"][0]
+            self.send_response(200)
+            self.send_header("Content-type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""
+                <html><body style="font-family: system-ui; text-align: center; padding-top: 50px;">
+                <h1>Authentication Successful!</h1>
+                <p>You can close this window and return to the terminal.</p>
+                </body></html>
+            """)
+        else:
+            self.server.auth_code = None
+            self.send_response(400)
+            self.end_headers()
+
+
+def authenticate(config):
+    """Run OAuth flow to get access token."""
+    scopes = "read:recovery read:cycles read:workout read:sleep read:profile read:body_measurement"
+
+    auth_params = {
+        "client_id": config["client_id"],
+        "redirect_uri": config["redirect_uri"],
+        "response_type": "code",
+        "scope": scopes,
+        "state": "whoop_cli_auth"
+    }
+
+    auth_url = f"{config['auth_url']}?{urlencode(auth_params)}"
+
+    print("Opening browser for Whoop authentication...")
+    print(f"If browser doesn't open, visit:\n{auth_url}\n")
+    webbrowser.open(auth_url)
+
+    # Start local server to receive callback
+    server = HTTPServer(("localhost", 8080), OAuthCallbackHandler)
+    server.auth_code = None
+    server.handle_request()
+
+    if not server.auth_code:
+        print("Error: Authentication failed", file=sys.stderr)
+        sys.exit(1)
+
+    # Exchange code for token
+    token_data = {
+        "grant_type": "authorization_code",
+        "code": server.auth_code,
+        "redirect_uri": config["redirect_uri"],
+        "client_id": config["client_id"],
+        "client_secret": config["client_secret"]
+    }
+
+    resp = requests.post(config["token_url"], data=token_data)
+    if resp.status_code != 200:
+        print(f"Error getting token: {resp.text}", file=sys.stderr)
+        sys.exit(1)
+
+    token = resp.json()
+    token["obtained_at"] = datetime.now().isoformat()
+    save_token(token)
+    print("Authentication successful! Token saved.")
+    return token
+
+
+def refresh_token(config, token):
+    """Refresh expired access token."""
+    token_data = {
+        "grant_type": "refresh_token",
+        "refresh_token": token["refresh_token"],
+        "client_id": config["client_id"],
+        "client_secret": config["client_secret"]
+    }
+
+    resp = requests.post(config["token_url"], data=token_data)
+    if resp.status_code != 200:
+        return None
+
+    new_token = resp.json()
+    new_token["obtained_at"] = datetime.now().isoformat()
+    save_token(new_token)
+    return new_token
+
+
+def get_token(config):
+    """Get valid access token, refreshing if needed."""
+    token = load_token()
+
+    if not token:
+        return authenticate(config)
+
+    # Check if token needs refresh (expires_in is usually in seconds)
+    obtained = datetime.fromisoformat(token.get("obtained_at", "2000-01-01"))
+    expires_in = token.get("expires_in", 3600)
+    if datetime.now() > obtained + timedelta(seconds=expires_in - 300):
+        print("Refreshing token...", file=sys.stderr)
+        new_token = refresh_token(config, token)
+        if new_token:
+            return new_token
+        return authenticate(config)
+
+    return token
+
+
+def api_request(config, token, endpoint, params=None):
+    """Make authenticated API request."""
+    headers = {"Authorization": f"Bearer {token['access_token']}"}
+    url = f"{config['api_base']}{endpoint}"
+    resp = requests.get(url, headers=headers, params=params)
+
+    if resp.status_code == 401:
+        # Token expired, try refresh
+        new_token = refresh_token(config, token)
+        if new_token:
+            headers = {"Authorization": f"Bearer {new_token['access_token']}"}
+            resp = requests.get(url, headers=headers, params=params)
+
+    if resp.status_code != 200:
+        print(f"API Error: {resp.status_code} - {resp.text}", file=sys.stderr)
+        return None
+
+    return resp.json()
+
+
+def ms_to_hours(ms):
+    """Convert milliseconds to hours."""
+    return ms / 3600000 if ms else 0
+
+
+def ms_to_minutes(ms):
+    """Convert milliseconds to minutes."""
+    return ms / 60000 if ms else 0
+
+
+def format_recovery(data, detailed=False):
+    """Format recovery data for display."""
+    if not data or "records" not in data:
+        return "No recovery data available"
+
+    lines = []
+    for record in data["records"][:5]:
+        score = record.get("score", {})
+        recovery_score = score.get("recovery_score")
+        hrv = score.get("hrv_rmssd_milli")
+        rhr = score.get("resting_heart_rate")
+        spo2 = score.get("spo2_percentage")
+        skin_temp = score.get("skin_temp_celsius")
+
+        created = record.get("created_at", "")[:10]
+
+        if recovery_score is not None:
+            status = "GREEN" if recovery_score >= 67 else "YELLOW" if recovery_score >= 34 else "RED"
+            line = f"{created}: {recovery_score}% ({status}) | HRV: {hrv:.1f}ms | RHR: {rhr}bpm"
+
+            if detailed:
+                if spo2:
+                    line += f"\n  SpO2: {spo2:.1f}%"
+                if skin_temp:
+                    line += f" | Skin Temp: {skin_temp:.1f}°C"
+
+            lines.append(line)
+
+    return "\n".join(lines) if lines else "No recovery scores available"
+
+
+def format_sleep(data, detailed=False):
+    """Format sleep data for display."""
+    if not data or "records" not in data:
+        return "No sleep data available"
+
+    lines = []
+    for record in data["records"][:5]:
+        score = record.get("score", {})
+        stage_summary = score.get("stage_summary", {})
+
+        total_ms = stage_summary.get("total_in_bed_time_milli", 0)
+        light_ms = stage_summary.get("total_light_sleep_time_milli", 0)
+        sws_ms = stage_summary.get("total_slow_wave_sleep_time_milli", 0)
+        rem_ms = stage_summary.get("total_rem_sleep_time_milli", 0)
+        awake_ms = stage_summary.get("total_awake_time_milli", 0)
+        sleep_ms = light_ms + sws_ms + rem_ms
+
+        efficiency = score.get("sleep_efficiency_percentage")
+        performance = score.get("sleep_performance_percentage")
+        consistency = score.get("sleep_consistency_percentage")
+        respiratory_rate = score.get("respiratory_rate")
+        sleep_cycles = stage_summary.get("sleep_cycle_count")
+        disturbances = stage_summary.get("disturbance_count")
+
+        # Sleep needed
+        sleep_needed = score.get("sleep_needed", {})
+        baseline_need = sleep_needed.get("baseline_milli", 0)
+        debt_need = sleep_needed.get("need_from_sleep_debt_milli", 0)
+
+        hours_in_bed = ms_to_hours(total_ms)
+        hours_sleep = ms_to_hours(sleep_ms)
+
+        created = record.get("created_at", "")[:10]
+
+        line = f"{created}: {hours_sleep:.1f}h sleep / {hours_in_bed:.1f}h in bed | Efficiency: {efficiency:.0f}%"
+
+        if detailed:
+            line += f"\n  Performance: {performance:.0f}% | Consistency: {consistency:.0f}%"
+            line += f"\n  Light: {ms_to_hours(light_ms):.1f}h | Deep(SWS): {ms_to_hours(sws_ms):.1f}h | REM: {ms_to_hours(rem_ms):.1f}h"
+            line += f"\n  Awake: {ms_to_minutes(awake_ms):.0f}min | Cycles: {sleep_cycles} | Disturbances: {disturbances}"
+            if respiratory_rate:
+                line += f"\n  Respiratory Rate: {respiratory_rate:.1f} breaths/min"
+            if baseline_need:
+                line += f"\n  Sleep Needed: {ms_to_hours(baseline_need):.1f}h base + {ms_to_hours(debt_need):.1f}h debt"
+
+        lines.append(line)
+
+    return "\n".join(lines) if lines else "No sleep data available"
+
+
+def format_strain(data):
+    """Format cycle/strain data for display."""
+    if not data or "records" not in data:
+        return "No strain data available"
+
+    lines = []
+    for record in data["records"][:5]:
+        score = record.get("score", {})
+        strain = score.get("strain")
+        kilojoules = score.get("kilojoule")
+        avg_hr = score.get("average_heart_rate")
+        max_hr = score.get("max_heart_rate")
+
+        start = record.get("start", "")[:10]
+
+        if strain is not None:
+            line = f"{start}: Strain {strain:.1f} | {kilojoules:.0f} kJ | Avg HR: {avg_hr}bpm"
+            if max_hr:
+                line += f" | Max HR: {max_hr}bpm"
+            lines.append(line)
+
+    return "\n".join(lines) if lines else "No strain data available"
+
+
+def format_profile(data):
+    """Format profile data for display."""
+    if not data:
+        return "No profile data available"
+
+    return f"""Name: {data.get('first_name', '')} {data.get('last_name', '')}
+Email: {data.get('email', '')}
+User ID: {data.get('user_id', '')}"""
+
+
+def format_body(data):
+    """Format body measurement data for display."""
+    if not data:
+        return "No body measurement data available"
+
+    height_m = data.get("height_meter")
+    weight_kg = data.get("weight_kilogram")
+    max_hr = data.get("max_heart_rate")
+
+    lines = []
+    if height_m:
+        height_ft = height_m * 3.28084
+        lines.append(f"Height: {height_m:.2f}m ({height_ft:.1f}ft)")
+    if weight_kg:
+        weight_lbs = weight_kg * 2.20462
+        lines.append(f"Weight: {weight_kg:.1f}kg ({weight_lbs:.1f}lbs)")
+    if max_hr:
+        lines.append(f"Max Heart Rate: {max_hr}bpm")
+
+    return "\n".join(lines) if lines else "No body measurements available"
+
+
+def format_workouts(data, detailed=False):
+    """Format workout data for display."""
+    if not data or "records" not in data:
+        return "No workout data available"
+
+    lines = []
+    for record in data["records"][:10]:
+        score = record.get("score") or {}
+        strain = score.get("strain")
+        kilojoules = score.get("kilojoule")
+        avg_hr = score.get("average_heart_rate")
+        max_hr = score.get("max_heart_rate")
+        distance = score.get("distance_meter")
+        altitude_gain = score.get("altitude_gain_meter")
+
+        # HR zones (in milliseconds)
+        zone_durations = {
+            "Zone 0 (50-60%)": score.get("zone_zero_milli", 0),
+            "Zone 1 (60-70%)": score.get("zone_one_milli", 0),
+            "Zone 2 (70-80%)": score.get("zone_two_milli", 0),
+            "Zone 3 (80-90%)": score.get("zone_three_milli", 0),
+            "Zone 4 (90-95%)": score.get("zone_four_milli", 0),
+            "Zone 5 (95-100%)": score.get("zone_five_milli", 0),
+        }
+
+        sport_id = record.get("sport_id", -1)
+        sport_name = SPORT_NAMES.get(sport_id, f"Sport {sport_id}")
+
+        start = record.get("start", "")[:16].replace("T", " ")
+        end = record.get("end", "")
+
+        # Calculate duration
+        if start and end:
+            try:
+                start_dt = datetime.fromisoformat(record.get("start", "").replace("Z", "+00:00"))
+                end_dt = datetime.fromisoformat(record.get("end", "").replace("Z", "+00:00"))
+                duration_mins = (end_dt - start_dt).total_seconds() / 60
+            except:
+                duration_mins = 0
+        else:
+            duration_mins = 0
+
+        if strain is not None:
+            line = f"{start}: {sport_name}"
+            line += f"\n  Strain: {strain:.1f} | Duration: {duration_mins:.0f}min | {kilojoules:.0f} kJ"
+            line += f"\n  Avg HR: {avg_hr}bpm | Max HR: {max_hr}bpm"
+
+            if distance and distance > 0:
+                dist_km = distance / 1000
+                dist_mi = dist_km * 0.621371
+                line += f"\n  Distance: {dist_km:.2f}km ({dist_mi:.2f}mi)"
+
+            if altitude_gain and altitude_gain > 0:
+                alt_ft = altitude_gain * 3.28084
+                line += f" | Elevation: +{altitude_gain:.0f}m (+{alt_ft:.0f}ft)"
+
+            if detailed:
+                line += "\n  HR Zones:"
+                for zone_name, zone_ms in zone_durations.items():
+                    if zone_ms > 0:
+                        line += f"\n    {zone_name}: {ms_to_minutes(zone_ms):.0f}min"
+
+            lines.append(line)
+
+    return "\n\n".join(lines) if lines else "No workout data available"
+
+
+def cmd_auth(args, config):
+    """Authenticate with Whoop."""
+    authenticate(config)
+
+
+def cmd_recovery(args, config):
+    """Get recovery data."""
+    token = get_token(config)
+
+    params = {"limit": args.limit}
+    if args.start:
+        params["start"] = args.start
+    if args.end:
+        params["end"] = args.end
+
+    data = api_request(config, token, "/v2/recovery", params)
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(format_recovery(data, detailed=args.detailed))
+
+
+def cmd_sleep(args, config):
+    """Get sleep data."""
+    token = get_token(config)
+
+    params = {"limit": args.limit}
+    if args.start:
+        params["start"] = args.start
+    if args.end:
+        params["end"] = args.end
+
+    data = api_request(config, token, "/v2/activity/sleep", params)
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(format_sleep(data, detailed=args.detailed))
+
+
+def cmd_strain(args, config):
+    """Get strain/cycle data."""
+    token = get_token(config)
+
+    params = {"limit": args.limit}
+    if args.start:
+        params["start"] = args.start
+    if args.end:
+        params["end"] = args.end
+
+    data = api_request(config, token, "/v2/cycle", params)
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(format_strain(data))
+
+
+def cmd_workouts(args, config):
+    """Get workout data."""
+    token = get_token(config)
+
+    params = {"limit": args.limit}
+    if args.start:
+        params["start"] = args.start
+    if args.end:
+        params["end"] = args.end
+
+    data = api_request(config, token, "/v2/activity/workout", params)
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(format_workouts(data, detailed=args.detailed))
+
+
+def cmd_profile(args, config):
+    """Get profile data."""
+    token = get_token(config)
+    data = api_request(config, token, "/v2/user/profile/basic")
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(format_profile(data))
+
+
+def cmd_body(args, config):
+    """Get body measurements."""
+    token = get_token(config)
+    data = api_request(config, token, "/v2/user/measurement/body")
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(format_body(data))
+
+
+def cmd_today(args, config):
+    """Get today's summary."""
+    token = get_token(config)
+
+    today = datetime.now().strftime("%Y-%m-%dT00:00:00.000Z")
+    params = {"start": today, "limit": 1}
+
+    print("=== Today's Whoop Summary ===\n")
+
+    # Recovery
+    recovery = api_request(config, token, "/v2/recovery", params)
+    if recovery and recovery.get("records"):
+        r = recovery["records"][0]
+        score = r.get("score", {})
+        rec_score = score.get("recovery_score")
+        hrv = score.get("hrv_rmssd_milli")
+        rhr = score.get("resting_heart_rate")
+        spo2 = score.get("spo2_percentage")
+        skin_temp = score.get("skin_temp_celsius")
+
+        if rec_score is not None:
+            status = "GREEN" if rec_score >= 67 else "YELLOW" if rec_score >= 34 else "RED"
+            print(f"Recovery: {rec_score}% ({status})")
+            print(f"  HRV: {hrv:.1f}ms | RHR: {rhr}bpm")
+            if spo2:
+                print(f"  SpO2: {spo2:.1f}%", end="")
+            if skin_temp:
+                print(f" | Skin Temp: {skin_temp:.1f}°C", end="")
+            if spo2 or skin_temp:
+                print()
+    else:
+        print("Recovery: No data yet")
+
+    print()
+
+    # Strain
+    strain = api_request(config, token, "/v2/cycle", params)
+    if strain and strain.get("records"):
+        s = strain["records"][0]
+        score = s.get("score", {})
+        strain_val = score.get("strain")
+        kj = score.get("kilojoule")
+        avg_hr = score.get("average_heart_rate")
+        max_hr = score.get("max_heart_rate")
+
+        if strain_val is not None:
+            print(f"Strain: {strain_val:.1f}")
+            print(f"  Calories: {kj:.0f} kJ | Avg HR: {avg_hr}bpm | Max HR: {max_hr}bpm")
+    else:
+        print("Strain: No data yet")
+
+    print()
+
+    # Last night's sleep
+    sleep = api_request(config, token, "/v2/activity/sleep", {"limit": 1})
+    if sleep and sleep.get("records"):
+        sl = sleep["records"][0]
+        score = sl.get("score", {})
+        stage_summary = score.get("stage_summary", {})
+
+        light_ms = stage_summary.get("total_light_sleep_time_milli", 0)
+        sws_ms = stage_summary.get("total_slow_wave_sleep_time_milli", 0)
+        rem_ms = stage_summary.get("total_rem_sleep_time_milli", 0)
+        sleep_ms = light_ms + sws_ms + rem_ms
+
+        efficiency = score.get("sleep_efficiency_percentage")
+        performance = score.get("sleep_performance_percentage")
+        respiratory = score.get("respiratory_rate")
+
+        hours = ms_to_hours(sleep_ms)
+        print(f"Last Sleep: {hours:.1f} hours")
+        if efficiency:
+            print(f"  Efficiency: {efficiency:.0f}% | Performance: {performance:.0f}%")
+        print(f"  Light: {ms_to_hours(light_ms):.1f}h | Deep: {ms_to_hours(sws_ms):.1f}h | REM: {ms_to_hours(rem_ms):.1f}h")
+        if respiratory:
+            print(f"  Respiratory Rate: {respiratory:.1f} breaths/min")
+    else:
+        print("Sleep: No data yet")
+
+    print()
+
+    # Today's workouts
+    workouts = api_request(config, token, "/v2/activity/workout", params)
+    if workouts and workouts.get("records"):
+        print(f"Workouts Today: {len(workouts['records'])}")
+        for w in workouts["records"][:3]:
+            score = w.get("score", {})
+            sport_id = w.get("sport_id", -1)
+            sport_name = SPORT_NAMES.get(sport_id, f"Sport {sport_id}")
+            strain = score.get("strain", 0)
+            print(f"  - {sport_name}: Strain {strain:.1f}")
+    else:
+        print("Workouts Today: None yet")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Whoop CLI - Access your Whoop data from the command line"
+    )
+    subparsers = parser.add_subparsers(dest="command", help="Commands")
+
+    # Auth command
+    auth_parser = subparsers.add_parser("auth", help="Authenticate with Whoop")
+    auth_parser.set_defaults(func=cmd_auth)
+
+    # Today command
+    today_parser = subparsers.add_parser("today", help="Get today's summary")
+    today_parser.set_defaults(func=cmd_today)
+
+    # Recovery command
+    recovery_parser = subparsers.add_parser("recovery", help="Get recovery data")
+    recovery_parser.add_argument("--limit", type=int, default=5, help="Number of records")
+    recovery_parser.add_argument("--start", help="Start date (YYYY-MM-DD)")
+    recovery_parser.add_argument("--end", help="End date (YYYY-MM-DD)")
+    recovery_parser.add_argument("--json", action="store_true", help="Output raw JSON")
+    recovery_parser.add_argument("--detailed", "-d", action="store_true", help="Show detailed data")
+    recovery_parser.set_defaults(func=cmd_recovery)
+
+    # Sleep command
+    sleep_parser = subparsers.add_parser("sleep", help="Get sleep data")
+    sleep_parser.add_argument("--limit", type=int, default=5, help="Number of records")
+    sleep_parser.add_argument("--start", help="Start date (YYYY-MM-DD)")
+    sleep_parser.add_argument("--end", help="End date (YYYY-MM-DD)")
+    sleep_parser.add_argument("--json", action="store_true", help="Output raw JSON")
+    sleep_parser.add_argument("--detailed", "-d", action="store_true", help="Show detailed data (stages, cycles, etc.)")
+    sleep_parser.set_defaults(func=cmd_sleep)
+
+    # Strain command
+    strain_parser = subparsers.add_parser("strain", help="Get strain/cycle data")
+    strain_parser.add_argument("--limit", type=int, default=5, help="Number of records")
+    strain_parser.add_argument("--start", help="Start date (YYYY-MM-DD)")
+    strain_parser.add_argument("--end", help="End date (YYYY-MM-DD)")
+    strain_parser.add_argument("--json", action="store_true", help="Output raw JSON")
+    strain_parser.set_defaults(func=cmd_strain)
+
+    # Workouts command
+    workouts_parser = subparsers.add_parser("workouts", help="Get workout data")
+    workouts_parser.add_argument("--limit", type=int, default=5, help="Number of records")
+    workouts_parser.add_argument("--start", help="Start date (YYYY-MM-DD)")
+    workouts_parser.add_argument("--end", help="End date (YYYY-MM-DD)")
+    workouts_parser.add_argument("--json", action="store_true", help="Output raw JSON")
+    workouts_parser.add_argument("--detailed", "-d", action="store_true", help="Show HR zones")
+    workouts_parser.set_defaults(func=cmd_workouts)
+
+    # Profile command
+    profile_parser = subparsers.add_parser("profile", help="Get profile data")
+    profile_parser.add_argument("--json", action="store_true", help="Output raw JSON")
+    profile_parser.set_defaults(func=cmd_profile)
+
+    # Body command
+    body_parser = subparsers.add_parser("body", help="Get body measurements")
+    body_parser.add_argument("--json", action="store_true", help="Output raw JSON")
+    body_parser.set_defaults(func=cmd_body)
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    config = load_config()
+    args.func(args, config)
+
+
+if __name__ == "__main__":
+    main()

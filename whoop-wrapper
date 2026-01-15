@@ -1,0 +1,2 @@
+#!/bin/bash
+~/repos/whoop-cli/venv/bin/python ~/repos/whoop-cli/whoop "$@"
