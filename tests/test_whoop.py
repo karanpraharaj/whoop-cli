@@ -103,11 +103,14 @@ class FormatTest(unittest.TestCase):
         out = whoop.format_sleep({"records": [sleep_record(scored=False)]})
         self.assertIn("not scored yet", out)
 
-    def test_strain_shows_kcal_and_local_date(self):
-        cycle = {"start": "2026-10-10T03:00:00.000Z", "timezone_offset": "-05:00", "step_count": 1000,
-                 "score": {"strain": 5.0, "kilojoule": 4184.0, "average_heart_rate": 70, "max_heart_rate": 150}}
-        out = whoop.format_strain({"records": [cycle]})
-        self.assertTrue(out.startswith("2026-10-09: Strain 5.0 | 1000 kcal"), out)
+    def test_strain_shows_kcal_and_wake_day(self):
+        # Cycles start at sleep onset: 10 pm Oct 9 is the Oct 10 day, 1 am Oct 3 is the Oct 3 day
+        score = {"strain": 5.0, "kilojoule": 4184.0, "average_heart_rate": 70, "max_heart_rate": 150}
+        evening = {"start": "2026-10-10T03:00:00.000Z", "timezone_offset": "-05:00", "score": score}
+        after_midnight = {"start": "2026-10-03T06:04:00.000Z", "timezone_offset": "-05:00", "score": score}
+        out = whoop.format_strain({"records": [evening, after_midnight]}).splitlines()
+        self.assertTrue(out[0].startswith("2026-10-10: Strain 5.0 | 1000 kcal"), out)
+        self.assertTrue(out[1].startswith("2026-10-03:"), out)
 
 
 class FetchRecordsTest(unittest.TestCase):
@@ -130,6 +133,86 @@ class FetchRecordsTest(unittest.TestCase):
         self.assertEqual(data["records"], list(range(30)))
         self.assertEqual([c["limit"] for c in calls], [25, 5])
         self.assertEqual(calls[1]["nextToken"], "a")
+
+
+class Response:
+    def __init__(self, status, body=None, headers=None):
+        self.status_code, self.body, self.headers, self.text = status, body, headers or {}, ""
+
+    def json(self):
+        return self.body
+
+
+class Patch:
+    """Temporarily replace attributes on the whoop module (or objects it holds)."""
+
+    def __init__(self, **attrs):
+        self.attrs = attrs
+
+    def __enter__(self):
+        self.saved = {}
+        for dotted, value in self.attrs.items():
+            target, name = self._resolve(dotted)
+            self.saved[dotted] = getattr(target, name)
+            setattr(target, name, value)
+        return self
+
+    def __exit__(self, *exc):
+        for dotted, value in self.saved.items():
+            target, name = self._resolve(dotted)
+            setattr(target, name, value)
+
+    @staticmethod
+    def _resolve(dotted):
+        parts = dotted.split("__")
+        target = whoop
+        for part in parts[:-1]:
+            target = getattr(target, part)
+        return target, parts[-1]
+
+
+class ReliabilityTest(unittest.TestCase):
+    def test_today_lists_every_workout(self):
+        calls = {}
+
+        def fake_request(config, token, endpoint, params=None):
+            calls[endpoint] = dict(params)
+            return None
+
+        with Patch(get_token=lambda config: {}, api_request=fake_request), \
+                open(os.devnull, "w") as devnull, Patch(sys__stdout=devnull):
+            whoop.cmd_today(None, {})
+        self.assertEqual(calls["/v2/activity/workout"]["limit"], 25)
+
+    def test_rate_limited_request_waits_and_retries(self):
+        responses = [Response(429, headers={"X-RateLimit-Reset": "3"}), Response(200, {"records": []})]
+        sleeps = []
+        with Patch(requests__get=lambda *a, **k: responses.pop(0), time__sleep=sleeps.append), \
+                open(os.devnull, "w") as devnull, Patch(sys__stderr=devnull):
+            data = whoop.api_request({"api_base": ""}, {"access_token": "x"}, "/v2/cycle")
+        self.assertEqual(data, {"records": []})
+        self.assertEqual(sleeps, [3])
+
+    def test_login_fails_fast_without_a_terminal(self):
+        opened = []
+        with Patch(sys__stdin=open(os.devnull)), Patch(webbrowser__open=opened.append), \
+                open(os.devnull, "w") as devnull, Patch(sys__stderr=devnull):
+            with self.assertRaises(SystemExit):
+                whoop.authenticate({})
+        self.assertEqual(opened, [])
+
+    def test_rejected_token_reuses_one_another_process_saved(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file, lock_file = Path(tmp) / "token.json", Path(tmp) / ".token.lock"
+            token_file.write_text('{"access_token": "fresh", "refresh_token": "r2"}')
+
+            def no_refresh(config, token):
+                raise AssertionError("must not spend a refresh token another process already rotated")
+
+            with Patch(TOKEN_FILE=token_file, LOCK_FILE=lock_file, refresh_token=no_refresh):
+                token = whoop.recover_token({}, {"access_token": "stale", "refresh_token": "r1"})
+        self.assertEqual(token["access_token"], "fresh")
 
 
 if __name__ == "__main__":

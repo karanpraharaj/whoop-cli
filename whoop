@@ -5,10 +5,13 @@ Uses Whoop API v2 with OAuth 2.0 authentication.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import sys
+import time
 import webbrowser
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -19,6 +22,7 @@ import requests
 CONFIG_DIR = Path(__file__).parent
 CONFIG_FILE = CONFIG_DIR / "config.json"
 TOKEN_FILE = CONFIG_DIR / "token.json"
+LOCK_FILE = CONFIG_DIR / ".token.lock"
 
 def sport_label(record):
     """Whoop's own activity name, e.g. "weightlifting" -> "Weightlifting"."""
@@ -41,6 +45,14 @@ def load_token():
         with open(TOKEN_FILE) as f:
             return json.load(f)
     return None
+
+
+@contextmanager
+def token_lock():
+    """Whoop rotates the refresh token on every refresh, so parallel runs must not refresh at once."""
+    with open(LOCK_FILE, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def save_token(token):
@@ -76,6 +88,11 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
 
 def authenticate(config):
     """Run OAuth flow to get access token."""
+    if not sys.stdin.isatty():
+        # Without a terminal nobody can finish the browser login, so don't block waiting for it
+        print("Error: Whoop login needed. Run `~/repos/whoop-cli/whoop-wrapper auth` in a terminal.", file=sys.stderr)
+        sys.exit(1)
+
     # "offline" is what makes Whoop return a refresh_token
     scopes = "offline read:recovery read:cycles read:workout read:sleep read:profile read:body_measurement"
 
@@ -148,36 +165,59 @@ def refresh_token(config, token):
 
 def get_token(config):
     """Get valid access token, refreshing if needed."""
-    token = load_token()
+    with token_lock():
+        token = load_token()
 
-    if not token:
-        return authenticate(config)
+        if not token:
+            return authenticate(config)
 
-    # Check if token needs refresh (expires_in is usually in seconds)
-    obtained = datetime.fromisoformat(token.get("obtained_at", "2000-01-01"))
-    expires_in = token.get("expires_in", 3600)
-    if datetime.now() > obtained + timedelta(seconds=expires_in - 300):
-        print("Refreshing token...", file=sys.stderr)
-        new_token = refresh_token(config, token)
-        if new_token:
-            return new_token
-        return authenticate(config)
+        # Check if token needs refresh (expires_in is usually in seconds)
+        obtained = datetime.fromisoformat(token.get("obtained_at", "2000-01-01"))
+        expires_in = token.get("expires_in", 3600)
+        if datetime.now() > obtained + timedelta(seconds=expires_in - 300):
+            print("Refreshing token...", file=sys.stderr)
+            new_token = refresh_token(config, token)
+            if new_token:
+                return new_token
+            return authenticate(config)
 
-    return token
+        return token
+
+
+def recover_token(config, rejected):
+    """Replace a token the API rejected, unless another run already has."""
+    with token_lock():
+        current = load_token() or rejected
+        if current.get("access_token") != rejected.get("access_token"):
+            return current
+        return refresh_token(config, current)
+
+
+def get_with_retry(url, token, params):
+    """GET that waits out Whoop's rate limit (100 requests/minute) instead of failing."""
+    for _ in range(3):
+        resp = requests.get(url, headers={"Authorization": f"Bearer {token['access_token']}"}, params=params)
+        if resp.status_code != 429:
+            return resp
+        try:
+            wait = max(1, min(int(float(resp.headers.get("X-RateLimit-Reset", 60))), 60))
+        except ValueError:
+            wait = 60
+        print(f"Rate limited by Whoop; retrying in {wait}s...", file=sys.stderr)
+        time.sleep(wait)
+    return resp
 
 
 def api_request(config, token, endpoint, params=None):
     """Make authenticated API request."""
-    headers = {"Authorization": f"Bearer {token['access_token']}"}
     url = f"{config['api_base']}{endpoint}"
-    resp = requests.get(url, headers=headers, params=params)
+    resp = get_with_retry(url, token, params)
 
     if resp.status_code == 401:
         # Token expired, try refresh
-        new_token = refresh_token(config, token)
+        new_token = recover_token(config, token)
         if new_token:
-            headers = {"Authorization": f"Bearer {new_token['access_token']}"}
-            resp = requests.get(url, headers=headers, params=params)
+            resp = get_with_retry(url, new_token, params)
 
     if resp.status_code != 200:
         print(f"API Error: {resp.status_code} - {resp.text}", file=sys.stderr)
@@ -215,6 +255,14 @@ def local_time(record, field):
     utc = datetime.fromisoformat(record[field].replace("Z", "+00:00"))
     offset = record.get("timezone_offset")
     return utc.astimezone(datetime.strptime(offset, "%z").tzinfo if offset else None)
+
+
+def cycle_day(record):
+    """Whoop cycles run from one sleep onset to the next; name each after the day you wake up."""
+    start = local_time(record, "start")
+    if start.hour >= 12:  # fell asleep in the evening
+        start += timedelta(days=1)
+    return start.strftime("%Y-%m-%d")
 
 
 def kj_to_kcal(kj):
@@ -335,7 +383,7 @@ def format_strain(data):
         max_hr = score.get("max_heart_rate")
         steps = record.get("step_count")
 
-        start = local_time(record, "start").strftime("%Y-%m-%d")
+        start = cycle_day(record)
 
         if strain is not None:
             line = f"{start}: Strain {strain:.1f} | {kj_to_kcal(kilojoules):.0f} kcal | Avg HR: {avg_hr}bpm"
@@ -633,7 +681,7 @@ def cmd_today(args, config):
     print()
 
     # Today's workouts
-    workouts = api_request(config, token, "/v2/activity/workout", params)
+    workouts = api_request(config, token, "/v2/activity/workout", {"start": today, "limit": 25})
     if workouts and workouts.get("records"):
         print(f"Workouts Today: {len(workouts['records'])}")
         for w in workouts["records"][:3]:
