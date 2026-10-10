@@ -194,6 +194,34 @@ def iso_date(value):
     return local_midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
+def fetch_records(config, token, endpoint, params, limit):
+    """Collect up to `limit` records, following Whoop's next_token across 25-record pages."""
+    records = []
+    params = dict(params)
+    while len(records) < limit:
+        params["limit"] = min(25, limit - len(records))
+        page = api_request(config, token, endpoint, params)
+        if page is None:
+            return {"records": records} if records else None
+        records.extend(page.get("records", []))
+        if not page.get("next_token"):
+            break
+        params["nextToken"] = page["next_token"]
+    return {"records": records[:limit]}
+
+
+def local_time(record, field):
+    """A record's UTC timestamp in the wearer's timezone (system timezone if Whoop gives none)."""
+    utc = datetime.fromisoformat(record[field].replace("Z", "+00:00"))
+    offset = record.get("timezone_offset")
+    return utc.astimezone(datetime.strptime(offset, "%z").tzinfo if offset else None)
+
+
+def kj_to_kcal(kj):
+    """Whoop reports energy in kilojoules; people read calories (kcal)."""
+    return kj / 4.184 if kj else 0
+
+
 def ms_to_hours(ms):
     """Convert milliseconds to hours."""
     return ms / 3600000 if ms else 0
@@ -211,14 +239,14 @@ def format_recovery(data, detailed=False):
 
     lines = []
     for record in data["records"]:
-        score = record.get("score", {})
+        score = record.get("score") or {}
         recovery_score = score.get("recovery_score")
         hrv = score.get("hrv_rmssd_milli")
         rhr = score.get("resting_heart_rate")
         spo2 = score.get("spo2_percentage")
         skin_temp = score.get("skin_temp_celsius")
 
-        created = record.get("created_at", "")[:10]
+        created = local_time(record, "created_at").strftime("%Y-%m-%d")
 
         if recovery_score is not None:
             status = "GREEN" if recovery_score >= 67 else "YELLOW" if recovery_score >= 34 else "RED"
@@ -242,7 +270,12 @@ def format_sleep(data, detailed=False):
 
     lines = []
     for record in data["records"]:
-        score = record.get("score", {})
+        score = record.get("score") or {}
+        day = local_time(record, "end").strftime("%Y-%m-%d")
+        kind = "nap" if record.get("nap") else "sleep"
+        if not score:
+            lines.append(f"{day}: {kind} not scored yet")
+            continue
         stage_summary = score.get("stage_summary", {})
 
         total_ms = stage_summary.get("total_in_bed_time_milli", 0)
@@ -263,13 +296,13 @@ def format_sleep(data, detailed=False):
         sleep_needed = score.get("sleep_needed", {})
         baseline_need = sleep_needed.get("baseline_milli", 0)
         debt_need = sleep_needed.get("need_from_sleep_debt_milli", 0)
+        strain_need = sleep_needed.get("need_from_recent_strain_milli", 0)
+        nap_need = sleep_needed.get("need_from_recent_nap_milli", 0)  # negative after a nap
 
         hours_in_bed = ms_to_hours(total_ms)
         hours_sleep = ms_to_hours(sleep_ms)
 
-        created = record.get("created_at", "")[:10]
-
-        line = f"{created}: {hours_sleep:.1f}h sleep / {hours_in_bed:.1f}h in bed | Efficiency: {efficiency:.0f}%"
+        line = f"{day}: {hours_sleep:.1f}h {kind} / {hours_in_bed:.1f}h in bed | Efficiency: {efficiency:.0f}%"
 
         if detailed:
             line += f"\n  Performance: {performance:.0f}% | Consistency: {consistency:.0f}%"
@@ -278,7 +311,10 @@ def format_sleep(data, detailed=False):
             if respiratory_rate:
                 line += f"\n  Respiratory Rate: {respiratory_rate:.1f} breaths/min"
             if baseline_need:
-                line += f"\n  Sleep Needed: {ms_to_hours(baseline_need):.1f}h base + {ms_to_hours(debt_need):.1f}h debt"
+                total_need = baseline_need + debt_need + strain_need + nap_need
+                line += (f"\n  Sleep Needed: {ms_to_hours(total_need):.1f}h (base {ms_to_hours(baseline_need):.1f}h, "
+                         f"debt {ms_to_hours(debt_need):+.1f}h, strain {ms_to_hours(strain_need):+.1f}h, "
+                         f"nap {ms_to_hours(nap_need):+.1f}h)")
 
         lines.append(line)
 
@@ -292,17 +328,17 @@ def format_strain(data):
 
     lines = []
     for record in data["records"]:
-        score = record.get("score", {})
+        score = record.get("score") or {}
         strain = score.get("strain")
         kilojoules = score.get("kilojoule")
         avg_hr = score.get("average_heart_rate")
         max_hr = score.get("max_heart_rate")
         steps = record.get("step_count")
 
-        start = record.get("start", "")[:10]
+        start = local_time(record, "start").strftime("%Y-%m-%d")
 
         if strain is not None:
-            line = f"{start}: Strain {strain:.1f} | {kilojoules:.0f} kJ | Avg HR: {avg_hr}bpm"
+            line = f"{start}: Strain {strain:.1f} | {kj_to_kcal(kilojoules):.0f} kcal | Avg HR: {avg_hr}bpm"
             if max_hr:
                 line += f" | Max HR: {max_hr}bpm"
             if steps is not None:
@@ -359,19 +395,20 @@ def format_workouts(data, detailed=False):
         distance = score.get("distance_meter")
         altitude_gain = score.get("altitude_gain_meter")
 
-        # HR zones (in milliseconds)
+        # HR zones (in milliseconds), named as in Whoop's API spec
+        zones = score.get("zone_durations") or {}
         zone_durations = {
-            "Zone 0 (50-60%)": score.get("zone_zero_milli", 0),
-            "Zone 1 (60-70%)": score.get("zone_one_milli", 0),
-            "Zone 2 (70-80%)": score.get("zone_two_milli", 0),
-            "Zone 3 (80-90%)": score.get("zone_three_milli", 0),
-            "Zone 4 (90-95%)": score.get("zone_four_milli", 0),
-            "Zone 5 (95-100%)": score.get("zone_five_milli", 0),
+            "Zone 0 (very light)": zones.get("zone_zero_milli", 0),
+            "Zone 1 (light)": zones.get("zone_one_milli", 0),
+            "Zone 2 (moderate)": zones.get("zone_two_milli", 0),
+            "Zone 3 (hard)": zones.get("zone_three_milli", 0),
+            "Zone 4 (very hard)": zones.get("zone_four_milli", 0),
+            "Zone 5 (max effort)": zones.get("zone_five_milli", 0),
         }
 
         sport_name = sport_label(record)
 
-        start = record.get("start", "")[:16].replace("T", " ")
+        start = local_time(record, "start").strftime("%Y-%m-%d %H:%M")
         end = record.get("end", "")
 
         # Calculate duration
@@ -387,7 +424,7 @@ def format_workouts(data, detailed=False):
 
         if strain is not None:
             line = f"{start}: {sport_name}"
-            line += f"\n  Strain: {strain:.1f} | Duration: {duration_mins:.0f}min | {kilojoules:.0f} kJ"
+            line += f"\n  Strain: {strain:.1f} | Duration: {duration_mins:.0f}min | {kj_to_kcal(kilojoules):.0f} kcal"
             line += f"\n  Avg HR: {avg_hr}bpm | Max HR: {max_hr}bpm"
 
             if distance and distance > 0:
@@ -419,13 +456,13 @@ def cmd_recovery(args, config):
     """Get recovery data."""
     token = get_token(config)
 
-    params = {"limit": args.limit}
+    params = {}
     if args.start:
         params["start"] = iso_date(args.start)
     if args.end:
         params["end"] = iso_date(args.end)
 
-    data = api_request(config, token, "/v2/recovery", params)
+    data = fetch_records(config, token, "/v2/recovery", params, args.limit)
 
     if args.json:
         print(json.dumps(data, indent=2))
@@ -437,13 +474,13 @@ def cmd_sleep(args, config):
     """Get sleep data."""
     token = get_token(config)
 
-    params = {"limit": args.limit}
+    params = {}
     if args.start:
         params["start"] = iso_date(args.start)
     if args.end:
         params["end"] = iso_date(args.end)
 
-    data = api_request(config, token, "/v2/activity/sleep", params)
+    data = fetch_records(config, token, "/v2/activity/sleep", params, args.limit)
 
     if args.json:
         print(json.dumps(data, indent=2))
@@ -455,13 +492,13 @@ def cmd_strain(args, config):
     """Get strain/cycle data."""
     token = get_token(config)
 
-    params = {"limit": args.limit}
+    params = {}
     if args.start:
         params["start"] = iso_date(args.start)
     if args.end:
         params["end"] = iso_date(args.end)
 
-    data = api_request(config, token, "/v2/cycle", params)
+    data = fetch_records(config, token, "/v2/cycle", params, args.limit)
 
     if args.json:
         print(json.dumps(data, indent=2))
@@ -473,13 +510,13 @@ def cmd_workouts(args, config):
     """Get workout data."""
     token = get_token(config)
 
-    params = {"limit": args.limit}
+    params = {}
     if args.start:
         params["start"] = iso_date(args.start)
     if args.end:
         params["end"] = iso_date(args.end)
 
-    data = api_request(config, token, "/v2/activity/workout", params)
+    data = fetch_records(config, token, "/v2/activity/workout", params, args.limit)
 
     if args.json:
         print(json.dumps(data, indent=2))
@@ -522,7 +559,7 @@ def cmd_today(args, config):
     recovery = api_request(config, token, "/v2/recovery", params)
     if recovery and recovery.get("records"):
         r = recovery["records"][0]
-        score = r.get("score", {})
+        score = r.get("score") or {}
         rec_score = score.get("recovery_score")
         hrv = score.get("hrv_rmssd_milli")
         rhr = score.get("resting_heart_rate")
@@ -548,7 +585,7 @@ def cmd_today(args, config):
     strain = api_request(config, token, "/v2/cycle", params)
     if strain and strain.get("records"):
         s = strain["records"][0]
-        score = s.get("score", {})
+        score = s.get("score") or {}
         strain_val = score.get("strain")
         kj = score.get("kilojoule")
         avg_hr = score.get("average_heart_rate")
@@ -557,7 +594,7 @@ def cmd_today(args, config):
 
         if strain_val is not None:
             print(f"Strain: {strain_val:.1f}")
-            print(f"  Calories: {kj:.0f} kJ | Avg HR: {avg_hr}bpm | Max HR: {max_hr}bpm")
+            print(f"  Calories: {kj_to_kcal(kj):.0f} kcal | Avg HR: {avg_hr}bpm | Max HR: {max_hr}bpm")
             if steps is not None:
                 print(f"  Steps: {steps:,}")
     else:
@@ -566,10 +603,12 @@ def cmd_today(args, config):
     print()
 
     # Last night's sleep
-    sleep = api_request(config, token, "/v2/activity/sleep", {"limit": 1})
-    if sleep and sleep.get("records"):
-        sl = sleep["records"][0]
-        score = sl.get("score", {})
+    # Skip naps so a mid-day nap doesn't replace last night
+    sleep = api_request(config, token, "/v2/activity/sleep", {"limit": 5})
+    nights = [r for r in (sleep or {}).get("records", []) if not r.get("nap")]
+    if nights:
+        sl = nights[0]
+        score = sl.get("score") or {}
         stage_summary = score.get("stage_summary", {})
 
         light_ms = stage_summary.get("total_light_sleep_time_milli", 0)
@@ -598,7 +637,7 @@ def cmd_today(args, config):
     if workouts and workouts.get("records"):
         print(f"Workouts Today: {len(workouts['records'])}")
         for w in workouts["records"][:3]:
-            score = w.get("score", {})
+            score = w.get("score") or {}
             sport_name = sport_label(w)
             strain = score.get("strain", 0)
             print(f"  - {sport_name}: Strain {strain:.1f}")
