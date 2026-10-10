@@ -9,7 +9,7 @@ import json
 import os
 import sys
 import webbrowser
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs
@@ -20,18 +20,10 @@ CONFIG_DIR = Path(__file__).parent
 CONFIG_FILE = CONFIG_DIR / "config.json"
 TOKEN_FILE = CONFIG_DIR / "token.json"
 
-# Sport ID to name mapping
-SPORT_NAMES = {
-    0: "Running", 1: "Cycling", 2: "Swimming", 3: "Weightlifting", 4: "HIIT",
-    5: "Yoga", 6: "Pilates", 7: "CrossFit", 8: "Rowing", 9: "Walking",
-    10: "Tennis", 11: "Basketball", 12: "Soccer", 13: "Golf", 14: "Boxing",
-    15: "MMA", 16: "Climbing", 17: "Hiking", 18: "Spin", 19: "Dance",
-    20: "Surfing", 21: "Skiing", 22: "Snowboarding", 23: "Martial Arts",
-    24: "Elliptical", 25: "Stairmaster", 26: "Meditation", 27: "Other",
-    28: "Activity", 29: "Gymnastics", 30: "WHOOP Breathwork", 33: "Stretching",
-    44: "Functional Fitness", 48: "Duathlon", 52: "Triathlon", 63: "Pickleball",
-    71: "Assault Bike", -1: "Activity"
-}
+def sport_label(record):
+    """Whoop's own activity name, e.g. "weightlifting" -> "Weightlifting"."""
+    name = record.get("sport_name")
+    return name.replace("_", " ").title() if name else "Activity"
 
 
 def load_config():
@@ -84,7 +76,8 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
 
 def authenticate(config):
     """Run OAuth flow to get access token."""
-    scopes = "read:recovery read:cycles read:workout read:sleep read:profile read:body_measurement"
+    # "offline" is what makes Whoop return a refresh_token
+    scopes = "offline read:recovery read:cycles read:workout read:sleep read:profile read:body_measurement"
 
     auth_params = {
         "client_id": config["client_id"],
@@ -132,11 +125,15 @@ def authenticate(config):
 
 def refresh_token(config, token):
     """Refresh expired access token."""
+    if "refresh_token" not in token:
+        return None
+
     token_data = {
         "grant_type": "refresh_token",
         "refresh_token": token["refresh_token"],
         "client_id": config["client_id"],
-        "client_secret": config["client_secret"]
+        "client_secret": config["client_secret"],
+        "scope": "offline"
     }
 
     resp = requests.post(config["token_url"], data=token_data)
@@ -189,6 +186,14 @@ def api_request(config, token, endpoint, params=None):
     return resp.json()
 
 
+def iso_date(value):
+    """Whoop wants full UTC timestamps; expand a bare YYYY-MM-DD to local midnight."""
+    if len(value) != 10:
+        return value
+    local_midnight = datetime.strptime(value, "%Y-%m-%d").astimezone()
+    return local_midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
 def ms_to_hours(ms):
     """Convert milliseconds to hours."""
     return ms / 3600000 if ms else 0
@@ -205,7 +210,7 @@ def format_recovery(data, detailed=False):
         return "No recovery data available"
 
     lines = []
-    for record in data["records"][:5]:
+    for record in data["records"]:
         score = record.get("score", {})
         recovery_score = score.get("recovery_score")
         hrv = score.get("hrv_rmssd_milli")
@@ -236,7 +241,7 @@ def format_sleep(data, detailed=False):
         return "No sleep data available"
 
     lines = []
-    for record in data["records"][:5]:
+    for record in data["records"]:
         score = record.get("score", {})
         stage_summary = score.get("stage_summary", {})
 
@@ -286,12 +291,13 @@ def format_strain(data):
         return "No strain data available"
 
     lines = []
-    for record in data["records"][:5]:
+    for record in data["records"]:
         score = record.get("score", {})
         strain = score.get("strain")
         kilojoules = score.get("kilojoule")
         avg_hr = score.get("average_heart_rate")
         max_hr = score.get("max_heart_rate")
+        steps = record.get("step_count")
 
         start = record.get("start", "")[:10]
 
@@ -299,6 +305,8 @@ def format_strain(data):
             line = f"{start}: Strain {strain:.1f} | {kilojoules:.0f} kJ | Avg HR: {avg_hr}bpm"
             if max_hr:
                 line += f" | Max HR: {max_hr}bpm"
+            if steps is not None:
+                line += f" | Steps: {steps:,}"
             lines.append(line)
 
     return "\n".join(lines) if lines else "No strain data available"
@@ -342,7 +350,7 @@ def format_workouts(data, detailed=False):
         return "No workout data available"
 
     lines = []
-    for record in data["records"][:10]:
+    for record in data["records"]:
         score = record.get("score") or {}
         strain = score.get("strain")
         kilojoules = score.get("kilojoule")
@@ -361,8 +369,7 @@ def format_workouts(data, detailed=False):
             "Zone 5 (95-100%)": score.get("zone_five_milli", 0),
         }
 
-        sport_id = record.get("sport_id", -1)
-        sport_name = SPORT_NAMES.get(sport_id, f"Sport {sport_id}")
+        sport_name = sport_label(record)
 
         start = record.get("start", "")[:16].replace("T", " ")
         end = record.get("end", "")
@@ -414,9 +421,9 @@ def cmd_recovery(args, config):
 
     params = {"limit": args.limit}
     if args.start:
-        params["start"] = args.start
+        params["start"] = iso_date(args.start)
     if args.end:
-        params["end"] = args.end
+        params["end"] = iso_date(args.end)
 
     data = api_request(config, token, "/v2/recovery", params)
 
@@ -432,9 +439,9 @@ def cmd_sleep(args, config):
 
     params = {"limit": args.limit}
     if args.start:
-        params["start"] = args.start
+        params["start"] = iso_date(args.start)
     if args.end:
-        params["end"] = args.end
+        params["end"] = iso_date(args.end)
 
     data = api_request(config, token, "/v2/activity/sleep", params)
 
@@ -450,9 +457,9 @@ def cmd_strain(args, config):
 
     params = {"limit": args.limit}
     if args.start:
-        params["start"] = args.start
+        params["start"] = iso_date(args.start)
     if args.end:
-        params["end"] = args.end
+        params["end"] = iso_date(args.end)
 
     data = api_request(config, token, "/v2/cycle", params)
 
@@ -468,9 +475,9 @@ def cmd_workouts(args, config):
 
     params = {"limit": args.limit}
     if args.start:
-        params["start"] = args.start
+        params["start"] = iso_date(args.start)
     if args.end:
-        params["end"] = args.end
+        params["end"] = iso_date(args.end)
 
     data = api_request(config, token, "/v2/activity/workout", params)
 
@@ -506,7 +513,7 @@ def cmd_today(args, config):
     """Get today's summary."""
     token = get_token(config)
 
-    today = datetime.now().strftime("%Y-%m-%dT00:00:00.000Z")
+    today = iso_date(datetime.now().strftime("%Y-%m-%d"))
     params = {"start": today, "limit": 1}
 
     print("=== Today's Whoop Summary ===\n")
@@ -546,10 +553,13 @@ def cmd_today(args, config):
         kj = score.get("kilojoule")
         avg_hr = score.get("average_heart_rate")
         max_hr = score.get("max_heart_rate")
+        steps = s.get("step_count")
 
         if strain_val is not None:
             print(f"Strain: {strain_val:.1f}")
             print(f"  Calories: {kj:.0f} kJ | Avg HR: {avg_hr}bpm | Max HR: {max_hr}bpm")
+            if steps is not None:
+                print(f"  Steps: {steps:,}")
     else:
         print("Strain: No data yet")
 
@@ -589,8 +599,7 @@ def cmd_today(args, config):
         print(f"Workouts Today: {len(workouts['records'])}")
         for w in workouts["records"][:3]:
             score = w.get("score", {})
-            sport_id = w.get("sport_id", -1)
-            sport_name = SPORT_NAMES.get(sport_id, f"Sport {sport_id}")
+            sport_name = sport_label(w)
             strain = score.get("strain", 0)
             print(f"  - {sport_name}: Strain {strain:.1f}")
     else:
